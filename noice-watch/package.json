@@ -1,0 +1,19 @@
+{
+  "name": "noice-watch",
+  "version": "1.0.0",
+  "description": "Minimal stealth Telegram watchlist for Swiggy Instamart's The NOICE Store (Dokploy / ARM64 ready)",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "once": "node src/index.js --once",
+    "dry-run": "node src/index.js --once --dry-run",
+    "probe": "node src/index.js --probe",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "puppeteer-core": "^25.10.0"
+  }
+}

@@ -1,0 +1,47 @@
+services:
+  noice-watch:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    shm_size: "256mb"
+    mem_limit: 1536m
+    environment:
+      TZ: ${TZ:-Asia/Kolkata}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      SWIGGY_STORE_ID: ${SWIGGY_STORE_ID:-}
+      SWIGGY_PRIMARY_STORE_ID: ${SWIGGY_PRIMARY_STORE_ID:-}
+      SWIGGY_SECONDARY_STORE_ID: ${SWIGGY_SECONDARY_STORE_ID:-}
+      NOICE_MIN_DISCOUNT: ${NOICE_MIN_DISCOUNT:-70}
+      INTERVAL_MINUTES: ${INTERVAL_MINUTES:-30}
+      JITTER_MAX_SECONDS: ${JITTER_MAX_SECONDS:-120}
+      ACTIVE_START_HOUR: ${ACTIVE_START_HOUR:-9}
+      ACTIVE_END_HOUR: ${ACTIVE_END_HOUR:-23}
+      REFRESH_CYCLE: ${REFRESH_CYCLE:-weekly}
+      WEEKLY_RESET_DAY: ${WEEKLY_RESET_DAY:-1}
+      SCRAPE_MODE: ${SCRAPE_MODE:-auto}
+      STEALTH_ENABLED: ${STEALTH_ENABLED:-true}
+      MAX_PAGES_PER_COLLECTION: ${MAX_PAGES_PER_COLLECTION:-3}
+      COLLECTION_DELAY_MIN_MS: ${COLLECTION_DELAY_MIN_MS:-1500}
+      COLLECTION_DELAY_MAX_MS: ${COLLECTION_DELAY_MAX_MS:-3200}
+      BLOCK_HEAVY_RESOURCES: ${BLOCK_HEAVY_RESOURCES:-false}
+      SWIGGY_BASE_URLS: ${SWIGGY_BASE_URLS:-https://instamart.in,https://www.swiggy.com}
+      SWIGGY_BUILD_VERSION: ${SWIGGY_BUILD_VERSION:-2.393.0}
+      SWIGGY_COOKIE: ${SWIGGY_COOKIE:-}
+      SWIGGY_DEVICE_ID: ${SWIGGY_DEVICE_ID:-}
+      PROXY_URL: ${PROXY_URL:-}
+      PROFILE_ROTATE_FAILURES: ${PROFILE_ROTATE_FAILURES:-3}
+      FAILURE_ALERT_THRESHOLD: ${FAILURE_ALERT_THRESHOLD:-3}
+      FAILURE_ALERT_COOLDOWN_MINUTES: ${FAILURE_ALERT_COOLDOWN_MINUTES:-360}
+      DATA_DIR: /app/data
+    volumes:
+      - noice_watch_data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  noice_watch_data:
