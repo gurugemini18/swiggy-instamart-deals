@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const { getCanonicalItemKey } = require('./tracker');
 
+const ITEMS_PER_FILTER_PAGE = 26;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const randBetween = (min, max) => min + Math.floor(Math.random() * (Math.max(min, max) - min + 1));
 
@@ -144,20 +145,27 @@ function parseItemsFromData(data, meta = {}) {
       ? `https://www.swiggy.com/instamart/item/${candidateId}`
       : searchLink;
 
+    const subLabel = meta.category && meta.category !== 'The NOICE Store' && meta.subCategory
+      ? `${meta.category} › ${meta.subCategory}`
+      : meta.subCategory || v.subCategoryType || '';
+
     items.push({
       skuId,
       productId: candidateId,
       parentProductId,
       name,
-      brand: v.brandName || v.brand || 'NOICE',
+      brand: v.brandName || v.brand || (meta.group === 'noice' ? 'NOICE' : 'Instamart'),
       pack: v.quantityDescription || '',
       price,
       mrp,
       discount,
       category: meta.category || 'The NOICE Store',
-      subCategory: meta.subCategory || v.subCategoryType || '',
+      subCategory: subLabel,
       collectionId: meta.collectionId || null,
-      dealType: 'noice',
+      filterId: meta.filterId || null,
+      group: meta.group || 'noice',
+      dealType: meta.group || 'noice',
+      minDiscount: Number.isFinite(meta.minDiscount) ? meta.minDiscount : null,
       itemLink,
       searchLink
     });
@@ -178,8 +186,14 @@ function getNextOffset(data, currentOffset, seenOffsets) {
     return nextNum > curNum ? nextStr : null;
   }
 
-  // Opaque string cursor support
   return nextStr !== String(currentOffset) ? nextStr : null;
+}
+
+function shouldFetchFilterPage2(parsedItems, minDiscount = 60) {
+  if (!Array.isArray(parsedItems) || parsedItems.length < 15) return false;
+  // Filter-v2 sorts discountPercentHighToLow; check last 2 items to tolerate 1 stray promoted item.
+  const tail = parsedItems.slice(-2);
+  return tail.some((it) => it && Number.isFinite(it.discount) && it.discount >= minDiscount);
 }
 
 function buildCollectionUrl(origin, collectionId, store, offset) {
@@ -193,6 +207,55 @@ function buildCollectionUrl(origin, collectionId, store, offset) {
     serviceLine: 'INSTAMART'
   });
   return `${origin}/api/instamart/collection/items?${params.toString()}`;
+}
+
+function buildFilterRequestUrl(origin, store, pageNo = 0) {
+  const params = new URLSearchParams({
+    storeId: store.sid,
+    primaryStoreId: store.pid || store.sid,
+    secondaryStoreId: store.secid || '',
+    pageNo: String(pageNo),
+    offset: String(pageNo),
+    page_name: 'category_listing_filter'
+  });
+  return `${origin}/api/instamart/category-listing/filter/v2?${params.toString()}`;
+}
+
+function buildFilterRequestBody(task, pageNo = 0) {
+  return {
+    categoryName: task.categoryName || task.category,
+    filterName: task.filterName || task.name,
+    filterId: String(task.filterId),
+    taxonomyType: task.taxonomyType || 'taxonomy 5',
+    items_offset: String(pageNo * ITEMS_PER_FILTER_PAGE),
+    facets: [],
+    sortAttribute: 'discountPercentHighToLow'
+  };
+}
+
+function dedupeTasksForRun(tasks) {
+  const byKey = new Map();
+  for (const t of tasks || []) {
+    const key = t.type === 'filter' ? `filter:${t.filterId}` : `collection:${t.collectionId}`;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, {
+        ...t,
+        taskKey: key,
+        groups: [t.group || 'noice'],
+        groupThresholds: { [t.group || 'noice']: t.minDiscount }
+      });
+    } else {
+      const grp = t.group || 'noice';
+      if (!existing.groups.includes(grp)) existing.groups.push(grp);
+      existing.groupThresholds[grp] = t.minDiscount;
+      if (Number.isFinite(t.minDiscount) && (!Number.isFinite(existing.minDiscount) || t.minDiscount < existing.minDiscount)) {
+        existing.minDiscount = t.minDiscount;
+      }
+      if ((t.maxPages || 0) > (existing.maxPages || 0)) existing.maxPages = t.maxPages;
+    }
+  }
+  return Array.from(byKey.values());
 }
 
 function parseCookiesForDomains(cookieHeader) {
@@ -267,6 +330,63 @@ function dedupeItems(rawPages) {
   return all;
 }
 
+function groupRawPages(rawPages, tasks) {
+  const pagesByGroup = {};
+  const statsByGroup = {};
+  const taskGroups = new Set();
+
+  for (const t of tasks) {
+    for (const grp of t.groups || [t.group || 'noice']) {
+      taskGroups.add(grp);
+      pagesByGroup[grp] = pagesByGroup[grp] || [];
+      statsByGroup[grp] = statsByGroup[grp] || { totalTasks: 0, okTasks: 0, failedTasks: 0, emptyTasks: 0, itemsCount: 0 };
+      statsByGroup[grp].totalTasks++;
+    }
+  }
+
+  const seenOkTaskByGroup = new Set();
+  const nonEmptyTaskByGroup = new Set();
+
+  for (const page of rawPages || []) {
+    const meta = page._meta || {};
+    const targets = Array.isArray(meta.groups) && meta.groups.length > 0 ? meta.groups : [meta.group || 'noice'];
+    const parsedCheck = parseItemsFromData(page, meta);
+    for (const grp of targets) {
+      if (!pagesByGroup[grp]) pagesByGroup[grp] = [];
+      if (!statsByGroup[grp]) statsByGroup[grp] = { totalTasks: 0, okTasks: 0, failedTasks: 0, emptyTasks: 0, itemsCount: 0 };
+      const groupMin = meta.groupThresholds?.[grp] ?? meta.minDiscount;
+      pagesByGroup[grp].push({
+        ...page,
+        _meta: { ...meta, group: grp, minDiscount: groupMin }
+      });
+      const tk = `${grp}::${meta.taskKey || meta.collectionId || meta.filterId}`;
+      seenOkTaskByGroup.add(tk);
+      if (parsedCheck.length > 0) nonEmptyTaskByGroup.add(tk);
+    }
+  }
+
+  const itemsByGroup = {};
+  for (const grp of taskGroups) {
+    itemsByGroup[grp] = dedupeItems(pagesByGroup[grp]);
+    let okCount = 0;
+    let emptyCount = 0;
+    for (const t of tasks) {
+      if (!(t.groups || [t.group || 'noice']).includes(grp)) continue;
+      const tk = `${grp}::${t.taskKey}`;
+      if (seenOkTaskByGroup.has(tk)) {
+        okCount++;
+        if (!nonEmptyTaskByGroup.has(tk)) emptyCount++;
+      }
+    }
+    statsByGroup[grp].okTasks = okCount;
+    statsByGroup[grp].emptyTasks = emptyCount;
+    statsByGroup[grp].failedTasks = Math.max(0, statsByGroup[grp].totalTasks - okCount);
+    statsByGroup[grp].itemsCount = itemsByGroup[grp].length;
+  }
+
+  return { itemsByGroup, statsByGroup };
+}
+
 function detectWafFromHeaders(status, headers, hasJsonData) {
   const xCache = headers.get('x-cache') || '';
   const xRateLimit = headers.get('x-rate-limit') || '';
@@ -309,15 +429,20 @@ function orderedOrigins(baseUrls) {
   return [cachedPreferredOrigin, ...baseUrls.filter((u) => u !== cachedPreferredOrigin)];
 }
 
-async function fetchSingleDirect(origin, collId, offset, cfg, deviceId) {
-  const url = buildCollectionUrl(origin, collId, cfg.store, offset);
+async function fetchTaskPageDirect(origin, task, pageOrOffset, cfg, deviceId) {
+  const isFilter = task.type === 'filter';
+  const url = isFilter
+    ? buildFilterRequestUrl(origin, cfg.store, Number(pageOrOffset))
+    : buildCollectionUrl(origin, task.collectionId, cfg.store, pageOrOffset);
   const headers = buildDirectHeaders(origin, cfg.scrape.buildVersion, deviceId, cfg.scrape.cookie);
-  const res = await fetch(url, {
-    method: 'GET',
+  const opts = {
+    method: isFilter ? 'POST' : 'GET',
     headers,
     signal: AbortSignal.timeout(cfg.scrape.requestTimeoutMs)
-  });
+  };
+  if (isFilter) opts.body = JSON.stringify(buildFilterRequestBody(task, Number(pageOrOffset)));
 
+  const res = await fetch(url, opts);
   const text = await res.text();
   let json = null;
   try {
@@ -335,18 +460,35 @@ async function fetchSingleDirect(origin, collId, offset, cfg, deviceId) {
   };
 }
 
-async function scrapeDirect(cfg, deviceId) {
-  const stats = { statuses: {}, empty200: 0, wafHits: 0, failedCollections: 0, lastError: null };
+function makeTaskMeta(task) {
+  return {
+    taskKey: task.taskKey,
+    group: task.group || 'noice',
+    groups: task.groups || [task.group || 'noice'],
+    groupThresholds: task.groupThresholds || {},
+    category: task.category || 'The NOICE Store',
+    subCategory: task.name,
+    collectionId: task.collectionId || null,
+    filterId: task.filterId || null,
+    minDiscount: task.minDiscount
+  };
+}
+
+async function scrapeTasksDirect(cfg, rawTasks, deviceId) {
+  const tasks = dedupeTasksForRun(rawTasks);
+  const stats = { statuses: {}, empty200: 0, wafHits: 0, failedTasks: 0, lastError: null };
   const rawPages = [];
+  if (tasks.length === 0) {
+    return { itemsByGroup: {}, statsByGroup: {}, modeUsed: 'direct', origin: cfg.scrape.baseUrls[0], stats, wafBlocked: false };
+  }
+
   let activeOrigin = null;
-
   const origins = orderedOrigins(cfg.scrape.baseUrls);
-  const firstColl = cfg.collections[0];
+  const firstTask = tasks[0];
 
-  // Probe the first collection across candidate origins before scanning all 16.
   for (const origin of origins) {
     try {
-      const res = await fetchSingleDirect(origin, firstColl.id, 0, cfg, deviceId);
+      const res = await fetchTaskPageDirect(origin, firstTask, 0, cfg, deviceId);
       const key = String(res.status);
       stats.statuses[key] = (stats.statuses[key] || 0) + 1;
       if (res.isWaf) stats.wafHits++;
@@ -355,18 +497,11 @@ async function scrapeDirect(cfg, deviceId) {
       if (res.ok) {
         activeOrigin = origin;
         cachedPreferredOrigin = origin;
-        res.json._meta = {
-          category: 'The NOICE Store',
-          subCategory: firstColl.name,
-          collectionId: firstColl.id
-        };
+        res.json._meta = makeTaskMeta(firstTask);
         rawPages.push(res.json);
         break;
       }
-
-      if (res.wafAction) {
-        stats.lastError = `WAF action "${res.wafAction}" on ${origin}`;
-      }
+      if (res.wafAction) stats.lastError = `WAF action "${res.wafAction}" on ${origin}`;
     } catch (err) {
       stats.statuses.error = (stats.statuses.error || 0) + 1;
       stats.lastError = err.message;
@@ -375,7 +510,7 @@ async function scrapeDirect(cfg, deviceId) {
 
   if (!activeOrigin) {
     return {
-      items: [],
+      ...groupRawPages([], tasks),
       modeUsed: 'direct',
       origin: origins[0],
       stats,
@@ -383,11 +518,67 @@ async function scrapeDirect(cfg, deviceId) {
     };
   }
 
-  // Page remaining pages of the first collection, then collections 1..15.
   let consecutiveFails = 0;
 
-  for (let i = 0; i < cfg.collections.length; i++) {
-    const coll = cfg.collections[i];
+  for (let i = 0; i < tasks.length; i++) {
+    const task = tasks[i];
+    const maxPages = task.maxPages || (task.type === 'filter' ? 2 : cfg.scrape.maxPagesPerCollection);
+
+    if (task.type === 'filter') {
+      let page1Json = i === 0 ? rawPages[0] : null;
+      if (!page1Json) {
+        await sleep(randBetween(cfg.scrape.collectionDelayMinMs, cfg.scrape.collectionDelayMaxMs));
+        try {
+          const res = await fetchTaskPageDirect(activeOrigin, task, 0, cfg, deviceId);
+          const key = String(res.status);
+          stats.statuses[key] = (stats.statuses[key] || 0) + 1;
+          if (res.isWaf) stats.wafHits++;
+          if (res.status === 200 && !res.json?.data) stats.empty200++;
+          if (!res.ok) {
+            consecutiveFails++;
+            stats.failedTasks++;
+            if (res.wafAction || consecutiveFails >= 3) {
+              stats.lastError = res.wafAction
+                ? `WAF challenge (${res.wafAction}) triggered; stopping direct scan`
+                : '3 consecutive failures on direct scan; aborting';
+              return { ...groupRawPages(rawPages, tasks), modeUsed: 'direct', origin: activeOrigin, stats, wafBlocked: true };
+            }
+            continue;
+          }
+          consecutiveFails = 0;
+          page1Json = res.json;
+          page1Json._meta = makeTaskMeta(task);
+          rawPages.push(page1Json);
+        } catch (err) {
+          consecutiveFails++;
+          stats.failedTasks++;
+          stats.statuses.error = (stats.statuses.error || 0) + 1;
+          stats.lastError = err.message;
+          if (consecutiveFails >= 3) break;
+          continue;
+        }
+      }
+
+      if (maxPages >= 2) {
+        const parsed1 = parseItemsFromData(page1Json, makeTaskMeta(task));
+        const threshold = Number.isFinite(task.minDiscount) ? task.minDiscount : cfg.minDiscount;
+        if (shouldFetchFilterPage2(parsed1, threshold)) {
+          await sleep(randBetween(cfg.scrape.collectionDelayMinMs, cfg.scrape.collectionDelayMaxMs));
+          try {
+            const res2 = await fetchTaskPageDirect(activeOrigin, task, 1, cfg, deviceId);
+            const key = String(res2.status);
+            stats.statuses[key] = (stats.statuses[key] || 0) + 1;
+            if (res2.ok) {
+              res2.json._meta = makeTaskMeta(task);
+              rawPages.push(res2.json);
+            }
+          } catch {}
+        }
+      }
+      continue;
+    }
+
+    // Collection task pagination
     const seenOffsets = new Set();
     let offset = '0';
     let pageCount = 0;
@@ -395,64 +586,45 @@ async function scrapeDirect(cfg, deviceId) {
     if (i === 0) {
       seenOffsets.add('0');
       const next = getNextOffset(rawPages[0], offset, seenOffsets);
-      if (!next || cfg.scrape.maxPagesPerCollection <= 1) continue;
+      if (!next || maxPages <= 1) continue;
       offset = next;
       pageCount = 1;
     }
 
-    while (pageCount < cfg.scrape.maxPagesPerCollection) {
+    while (pageCount < maxPages) {
       pageCount++;
       seenOffsets.add(offset);
       await sleep(randBetween(cfg.scrape.collectionDelayMinMs, cfg.scrape.collectionDelayMaxMs));
-
       try {
-        const res = await fetchSingleDirect(activeOrigin, coll.id, offset, cfg, deviceId);
+        const res = await fetchTaskPageDirect(activeOrigin, task, offset, cfg, deviceId);
         const key = String(res.status);
         stats.statuses[key] = (stats.statuses[key] || 0) + 1;
         if (res.isWaf) stats.wafHits++;
         if (res.status === 200 && !res.json?.data) stats.empty200++;
-
         if (!res.ok) {
           consecutiveFails++;
-          stats.failedCollections++;
+          stats.failedTasks++;
           if (res.wafAction || consecutiveFails >= 3) {
             stats.lastError = res.wafAction
               ? `WAF challenge (${res.wafAction}) triggered; stopping direct scan`
-              : `3 consecutive failures on direct scan; aborting`;
-            return {
-              items: dedupeItems(rawPages),
-              modeUsed: 'direct',
-              origin: activeOrigin,
-              stats,
-              wafBlocked: true
-            };
+              : '3 consecutive failures on direct scan; aborting';
+            return { ...groupRawPages(rawPages, tasks), modeUsed: 'direct', origin: activeOrigin, stats, wafBlocked: true };
           }
           break;
         }
-
         consecutiveFails = 0;
-        res.json._meta = {
-          category: 'The NOICE Store',
-          subCategory: coll.name,
-          collectionId: coll.id
-        };
+        res.json._meta = makeTaskMeta(task);
         rawPages.push(res.json);
-
         const next = getNextOffset(res.json, offset, seenOffsets);
         if (!next) break;
         offset = next;
       } catch (err) {
         consecutiveFails++;
+        stats.failedTasks++;
         stats.statuses.error = (stats.statuses.error || 0) + 1;
         stats.lastError = err.message;
         if (consecutiveFails >= 3) {
-          return {
-            items: dedupeItems(rawPages),
-            modeUsed: 'direct',
-            origin: activeOrigin,
-            stats,
-            wafBlocked: false
-          };
+          return { ...groupRawPages(rawPages, tasks), modeUsed: 'direct', origin: activeOrigin, stats, wafBlocked: false };
         }
         break;
       }
@@ -460,7 +632,7 @@ async function scrapeDirect(cfg, deviceId) {
   }
 
   return {
-    items: dedupeItems(rawPages),
+    ...groupRawPages(rawPages, tasks),
     modeUsed: 'direct',
     origin: activeOrigin,
     stats,
@@ -508,17 +680,11 @@ async function applyStealthFingerprint(page, browser, stealthEnabled) {
         bitness: '64'
       }
     });
-  } catch {
-    // Non-fatal on older/alternative Chromium builds.
-  }
+  } catch {}
 
   await page.evaluateOnNewDocument(() => {
-    try {
-      Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-    } catch {}
-    try {
-      Object.defineProperty(navigator, 'languages', { get: () => ['en-IN', 'en'] });
-    } catch {}
+    try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch {}
+    try { Object.defineProperty(navigator, 'languages', { get: () => ['en-IN', 'en'] }); } catch {}
     try {
       if (!window.chrome) {
         Object.defineProperty(window, 'chrome', { value: { runtime: {} }, configurable: true });
@@ -529,7 +695,7 @@ async function applyStealthFingerprint(page, browser, stealthEnabled) {
         const origQuery = navigator.permissions.query.bind(navigator.permissions);
         navigator.permissions.query = (params) =>
           params && params.name === 'notifications'
-            ? Promise.resolve({ state: Notification.permission })
+            ? Promise.resolve({ state: typeof Notification !== 'undefined' ? Notification.permission : 'default' })
             : origQuery(params);
       }
     } catch {}
@@ -615,10 +781,7 @@ async function navigateToWorkingOrigin(page, baseUrls) {
       const info = await page.evaluate(() => ({
         origin: window.location.origin,
         title: document.title || '',
-        buildVersion:
-          window.__BUILD_VERSION__ ||
-          window.__SWIGGY_GLOBAL__?.buildVersion ||
-          null
+        buildVersion: window.__BUILD_VERSION__ || window.__SWIGGY_GLOBAL__?.buildVersion || null
       }));
 
       lastInfo = { ...info, navStatus };
@@ -635,9 +798,9 @@ async function navigateToWorkingOrigin(page, baseUrls) {
   return lastInfo;
 }
 
-async function runInPageCollectionFetch(page, collections, cfg, deviceId) {
+async function runInPageTasksFetch(page, tasks, cfg, deviceId) {
   return page.evaluate(
-    async (colls, store, opt, devId) => {
+    async (taskList, store, opt, devId) => {
       const origin =
         window.location?.origin && window.location.origin.startsWith('http')
           ? window.location.origin
@@ -659,10 +822,7 @@ async function runInPageCollectionFetch(page, collections, cfg, deviceId) {
       const rand5 = () => Math.floor(10000 + Math.random() * 90000).toString();
       const makeMatcher = () => {
         const raw = rand5() + Date.now().toString() + rand5();
-        return raw
-          .split('')
-          .map((d) => (parseInt(d, 10) + 7).toString(36))
-          .join('');
+        return raw.split('').map((d) => (parseInt(d, 10) + 7).toString(36)).join('');
       };
       const pSleep = (ms) => new Promise((r) => setTimeout(r, ms));
       const jitter = (min, max) => min + Math.floor(Math.random() * (Math.max(min, max) - min + 1));
@@ -680,52 +840,114 @@ async function runInPageCollectionFetch(page, collections, cfg, deviceId) {
         return nextStr !== String(curOffset) ? nextStr : null;
       };
 
-      const stats = { statuses: {}, empty200: 0, wafHits: 0, failedCollections: 0, lastError: null };
+      const extractDiscountsInPage = (data) => {
+        const discounts = [];
+        const walk = (node) => {
+          if (!node || typeof node !== 'object') return;
+          const cardType = node['@type'] || '';
+          if (cardType.includes('InlineBanner') || cardType.includes('OOSItemCollectionCard') || node.adTag === 'SPONSORED') return;
+          if (Array.isArray(node.badges) && node.badges.some((b) => b?.type === 'BADGE_TYPE_AD')) return;
+          if (Array.isArray(node.variations)) {
+            for (const v of node.variations) {
+              if (!v || v.inventory?.inStock === false) continue;
+              const mrp = parseFloat(v.price?.mrp?.units ?? v.price?.mrp ?? 0);
+              const price = parseFloat(v.price?.offerPrice?.units ?? v.price?.offerPrice ?? 0);
+              if (mrp > 0 && price > 0 && price <= mrp) discounts.push(Math.round(((mrp - price) / mrp) * 100));
+            }
+          } else {
+            for (const val of Object.values(node)) walk(val);
+          }
+        };
+        walk(data?.data);
+        return discounts;
+      };
+
+      const shouldGrabFilterPage2 = (json, threshold) => {
+        const discs = extractDiscountsInPage(json);
+        if (discs.length < 15) return false;
+        return discs.slice(-2).some((d) => d >= threshold);
+      };
+
+      const makeMeta = (task) => ({
+        taskKey: task.taskKey,
+        group: task.group || 'noice',
+        groups: task.groups || [task.group || 'noice'],
+        groupThresholds: task.groupThresholds || {},
+        category: task.category || 'The NOICE Store',
+        subCategory: task.name,
+        collectionId: task.collectionId || null,
+        filterId: task.filterId || null,
+        minDiscount: task.minDiscount
+      });
+
+      const stats = { statuses: {}, empty200: 0, wafHits: 0, failedTasks: 0, lastError: null };
       const rawPages = [];
       const failedQueue = [];
 
-      const fetchOne = async (coll, offset) => {
-        const params = new URLSearchParams({
-          collectionId: String(coll.id),
-          isMonetised: 'true',
-          storeId: store.sid,
-          primaryStoreId: store.pid || store.sid,
-          secondaryStoreId: store.secid || '',
-          offset: String(offset),
-          serviceLine: 'INSTAMART'
-        });
-        const url = `${origin}/api/instamart/collection/items?${params.toString()}`;
-        try {
-          const res = await fetch(url, {
-            method: 'GET',
-            credentials: 'include',
-            headers: {
-              accept: '*/*',
-              'content-type': 'application/json',
-              matcher: makeMatcher(),
-              'x-build-version': buildVersion,
-              'x-device-id': devId
-            }
+      const fetchTaskPage = async (task, pageOrOffset) => {
+        const isFilter = task.type === 'filter';
+        const headers = {
+          accept: '*/*',
+          'content-type': 'application/json',
+          matcher: makeMatcher(),
+          'x-build-version': buildVersion,
+          'x-device-id': devId
+        };
+
+        let url;
+        let opts;
+        if (isFilter) {
+          const p = new URLSearchParams({
+            storeId: store.sid,
+            primaryStoreId: store.pid || store.sid,
+            secondaryStoreId: store.secid || '',
+            pageNo: String(pageOrOffset),
+            offset: String(pageOrOffset),
+            page_name: 'category_listing_filter'
           });
+          url = `${origin}/api/instamart/category-listing/filter/v2?${p.toString()}`;
+          opts = {
+            method: 'POST',
+            credentials: 'include',
+            headers,
+            body: JSON.stringify({
+              categoryName: task.categoryName || task.category,
+              filterName: task.filterName || task.name,
+              filterId: String(task.filterId),
+              taxonomyType: task.taxonomyType || 'taxonomy 5',
+              items_offset: String(Number(pageOrOffset) * 26),
+              facets: [],
+              sortAttribute: 'discountPercentHighToLow'
+            })
+          };
+        } else {
+          const p = new URLSearchParams({
+            collectionId: String(task.collectionId),
+            isMonetised: 'true',
+            storeId: store.sid,
+            primaryStoreId: store.pid || store.sid,
+            secondaryStoreId: store.secid || '',
+            offset: String(pageOrOffset),
+            serviceLine: 'INSTAMART'
+          });
+          url = `${origin}/api/instamart/collection/items?${p.toString()}`;
+          opts = { method: 'GET', credentials: 'include', headers };
+        }
+
+        try {
+          const res = await fetch(url, opts);
           const key = String(res.status);
           stats.statuses[key] = (stats.statuses[key] || 0) + 1;
           const wafAction = res.headers.get('x-amzn-waf-action') || '';
           const xRateLimit = res.headers.get('x-rate-limit') || '';
-          const isWaf =
-            Boolean(wafAction) ||
-            Boolean(xRateLimit) ||
-            res.status === 202 ||
-            res.status === 403 ||
-            res.status === 429;
+          const isWaf = Boolean(wafAction) || Boolean(xRateLimit) || res.status === 202 || res.status === 403 || res.status === 429;
           if (isWaf) stats.wafHits++;
 
           const json = await res.json().catch(() => null);
           if (res.status === 200 && json?.data) {
             return { ok: true, status: res.status, json, isWaf: false };
           }
-          if (res.status === 200 && !json?.data) {
-            stats.empty200++;
-          }
+          if (res.status === 200 && !json?.data) stats.empty200++;
           return { ok: false, status: res.status, json: null, isWaf, wafAction };
         } catch (err) {
           stats.statuses.error = (stats.statuses.error || 0) + 1;
@@ -734,117 +956,129 @@ async function runInPageCollectionFetch(page, collections, cfg, deviceId) {
         }
       };
 
-      // Pass 1: polite sequential scan with circuit breaker.
       let consecutiveFails = 0;
       let sawWaf = false;
 
-      for (let i = 0; i < colls.length; i++) {
-        const coll = colls[i];
-        const seenOffsets = new Set();
-        let offset = '0';
-        let pageCount = 0;
+      for (let i = 0; i < taskList.length; i++) {
+        const task = taskList[i];
+        const maxPages = task.maxPages || (task.type === 'filter' ? 2 : opt.maxPagesPerCollection);
 
-        while (pageCount < opt.maxPagesPerCollection) {
-          pageCount++;
-          seenOffsets.add(offset);
-          const res = await fetchOne(coll, offset);
+        if (task.type === 'filter') {
+          const res = await fetchTaskPage(task, 0);
           if (res.ok) {
             consecutiveFails = 0;
-            res.json._meta = {
-              category: 'The NOICE Store',
-              subCategory: coll.name,
-              collectionId: coll.id
-            };
+            res.json._meta = makeMeta(task);
             rawPages.push(res.json);
-            const next = nextOffsetOf(res.json, offset, seenOffsets);
-            if (!next) break;
-            offset = next;
+            const thr = Number.isFinite(task.minDiscount) ? task.minDiscount : opt.defaultMinDiscount;
+            if (maxPages >= 2 && shouldGrabFilterPage2(res.json, thr)) {
+              await pSleep(jitter(opt.delayMinMs, opt.delayMaxMs));
+              const res2 = await fetchTaskPage(task, 1);
+              if (res2.ok) {
+                res2.json._meta = makeMeta(task);
+                rawPages.push(res2.json);
+              }
+            }
           } else {
             consecutiveFails++;
-            failedQueue.push({ coll, offset });
+            failedQueue.push({ task, pageOrOffset: 0 });
             if (res.isWaf) {
               sawWaf = true;
               await pSleep(jitter(3500, 6000));
             }
-            break;
           }
-          await pSleep(jitter(opt.delayMinMs, opt.delayMaxMs));
+        } else {
+          const seenOffsets = new Set();
+          let offset = '0';
+          let pageCount = 0;
+          while (pageCount < maxPages) {
+            pageCount++;
+            seenOffsets.add(offset);
+            const res = await fetchTaskPage(task, offset);
+            if (res.ok) {
+              consecutiveFails = 0;
+              res.json._meta = makeMeta(task);
+              rawPages.push(res.json);
+              const next = nextOffsetOf(res.json, offset, seenOffsets);
+              if (!next) break;
+              offset = next;
+            } else {
+              consecutiveFails++;
+              failedQueue.push({ task, pageOrOffset: offset });
+              if (res.isWaf) {
+                sawWaf = true;
+                await pSleep(jitter(3500, 6000));
+              }
+              break;
+            }
+            if (pageCount < maxPages) await pSleep(jitter(opt.delayMinMs, opt.delayMaxMs));
+          }
         }
 
-        if (consecutiveFails >= 4 && i < colls.length - 1) {
-          for (let j = i + 1; j < colls.length; j++) {
-            failedQueue.push({ coll: colls[j], offset: '0' });
+        if (consecutiveFails >= 4 && i < taskList.length - 1) {
+          for (let j = i + 1; j < taskList.length; j++) {
+            failedQueue.push({ task: taskList[j], pageOrOffset: 0 });
           }
           break;
         }
+        await pSleep(jitter(opt.delayMinMs, opt.delayMaxMs));
       }
 
-      // Pass 2: single cooldown retry for queued failures.
       if (failedQueue.length > 0 && rawPages.length > 0) {
         await pSleep(sawWaf ? jitter(8000, 12000) : jitter(2500, 4000));
         let retryFails = 0;
         for (const entry of failedQueue) {
-          const res = await fetchOne(entry.coll, entry.offset);
+          const res = await fetchTaskPage(entry.task, entry.pageOrOffset);
           if (res.ok) {
             retryFails = 0;
-            res.json._meta = {
-              category: 'The NOICE Store',
-              subCategory: entry.coll.name,
-              collectionId: entry.coll.id
-            };
+            res.json._meta = makeMeta(entry.task);
             rawPages.push(res.json);
           } else {
             retryFails++;
-            stats.failedCollections++;
+            stats.failedTasks++;
             if (retryFails >= 3) break;
           }
           await pSleep(jitter(opt.delayMinMs, opt.delayMaxMs));
         }
       } else {
-        stats.failedCollections = failedQueue.length;
+        stats.failedTasks = failedQueue.length;
       }
 
-      return {
-        origin,
-        buildVersion,
-        rawPages,
-        stats
-      };
+      return { origin, buildVersion, rawPages, stats };
     },
-    collections,
+    tasks,
     cfg.store,
     {
       buildVersion: cfg.scrape.buildVersion,
       maxPagesPerCollection: cfg.scrape.maxPagesPerCollection,
       delayMinMs: cfg.scrape.collectionDelayMinMs,
-      delayMaxMs: cfg.scrape.collectionDelayMaxMs
+      delayMaxMs: cfg.scrape.collectionDelayMaxMs,
+      defaultMinDiscount: cfg.minDiscount
     },
     deviceId
   );
 }
 
-async function scrapeWithBrowser(cfg, deviceId) {
+async function scrapeTasksWithBrowser(cfg, rawTasks, deviceId) {
+  const tasks = dedupeTasksForRun(rawTasks);
   const { browser, page } = await launchBrowserSession(cfg);
   try {
     const navInfo = await navigateToWorkingOrigin(page, cfg.scrape.baseUrls);
     console.log(
-      `[Scraper] Browser ready | origin=${navInfo?.origin || 'unknown'} | navStatus=${navInfo?.navStatus ?? 'n/a'} | title="${(navInfo?.title || '').slice(0, 60)}"`
+      `[Scraper] Browser ready | origin=${navInfo?.origin || 'unknown'} | navStatus=${navInfo?.navStatus ?? 'n/a'} | tasks=${tasks.length} | title="${(navInfo?.title || '').slice(0, 60)}"`
     );
 
-    let data = await runInPageCollectionFetch(page, cfg.collections, cfg, deviceId);
+    let data = await runInPageTasksFetch(page, tasks, cfg, deviceId);
 
-    // One recovery reload if 0 pages succeeded (helps after initial WAF token settle).
     if ((data.rawPages || []).length === 0) {
       console.warn('[Scraper] 0 pages scraped in browser pass 1; refreshing session once...');
       await sleep(randBetween(4000, 6000));
       await navigateToWorkingOrigin(page, cfg.scrape.baseUrls);
-      data = await runInPageCollectionFetch(page, cfg.collections, cfg, deviceId);
+      data = await runInPageTasksFetch(page, tasks, cfg, deviceId);
     }
 
-    const items = dedupeItems(data.rawPages);
     const wafBlocked = data.stats.wafHits > 0 && (data.rawPages || []).length === 0;
     return {
-      items,
+      ...groupRawPages(data.rawPages, tasks),
       modeUsed: 'browser',
       origin: data.origin,
       buildVersion: data.buildVersion,
@@ -856,16 +1090,15 @@ async function scrapeWithBrowser(cfg, deviceId) {
   }
 }
 
-async function scrapeNoiceDeals(cfg) {
+async function scrapeTasks(cfg, tasks) {
   const deviceId = getOrCreateDeviceId(cfg);
   const mode = cfg.scrape.mode;
-
-  // Proxy credentials/SOCKS work natively in Chromium without extra npm deps.
   const skipDirect = mode === 'browser' || (mode === 'auto' && Boolean(cfg.scrape.proxyUrl));
 
   if (!skipDirect) {
-    const directRes = await scrapeDirect(cfg, deviceId);
-    if (directRes.items.length > 0 || mode === 'direct') {
+    const directRes = await scrapeTasksDirect(cfg, tasks, deviceId);
+    const totalItems = Object.values(directRes.itemsByGroup || {}).reduce((acc, arr) => acc + arr.length, 0);
+    if (totalItems > 0 || mode === 'direct') {
       return directRes;
     }
     console.warn(
@@ -873,14 +1106,46 @@ async function scrapeNoiceDeals(cfg) {
     );
   }
 
-  return scrapeWithBrowser(cfg, deviceId);
+  return scrapeTasksWithBrowser(cfg, tasks, deviceId);
+}
+
+async function scrapeNoiceDeals(cfg) {
+  const tasks = (cfg.groups?.noice?.tasks || cfg.collections.map((c) => ({
+    type: 'collection',
+    collectionId: c.id,
+    category: 'The NOICE Store',
+    name: c.name,
+    group: 'noice',
+    minDiscount: cfg.minDiscount,
+    maxPages: cfg.scrape.maxPagesPerCollection
+  })));
+  const res = await scrapeTasks(cfg, tasks);
+  return {
+    items: res.itemsByGroup?.noice || [],
+    modeUsed: res.modeUsed,
+    origin: res.origin,
+    buildVersion: res.buildVersion,
+    stats: res.stats,
+    wafBlocked: res.wafBlocked
+  };
 }
 
 async function probeConnectivity(cfg) {
   const deviceId = getOrCreateDeviceId(cfg);
-  const firstColl = cfg.collections[0]; // 408822 Top Deals
+  const collTask = {
+    type: 'collection',
+    collectionId: cfg.collections[0].id,
+    category: 'The NOICE Store',
+    name: cfg.collections[0].name,
+    group: 'noice',
+    maxPages: 1,
+    minDiscount: cfg.minDiscount
+  };
+  const filterTask = cfg.groups?.topDeals?.tasks?.[0] || null;
+  const probeTasks = filterTask ? [collTask, { ...filterTask, maxPages: 1 }] : [collTask];
+
   const report = {
-    collection: firstColl,
+    tasks: probeTasks.map((t) => ({ type: t.type, category: t.category, name: t.name, id: t.collectionId || t.filterId })),
     arch: process.arch,
     node: process.version,
     chromiumPath: findBrowserExecutable(cfg.scrape.executablePath),
@@ -890,42 +1155,45 @@ async function probeConnectivity(cfg) {
   };
 
   for (const origin of cfg.scrape.baseUrls) {
-    try {
-      const res = await fetchSingleDirect(origin, firstColl.id, 0, cfg, deviceId);
-      const parsed = res.ok ? parseItemsFromData(res.json, { subCategory: firstColl.name }) : [];
-      const nextOffset = res.ok ? res.json?.data?.pageOffset?.nextOffset : undefined;
-      report.direct.push({
-        origin,
-        ok: res.ok,
-        status: res.status,
-        contentType: res.contentType,
-        bodyLength: res.bodyLength,
-        isWaf: res.isWaf,
-        wafAction: res.wafAction || null,
-        xCache: res.xCache || null,
-        itemsParsed: parsed.length,
-        nextOffsetType: typeof nextOffset,
-        nextOffsetSample: nextOffset === undefined ? null : String(nextOffset).slice(0, 40)
-      });
-    } catch (err) {
-      report.direct.push({ origin, ok: false, error: err.message });
+    for (const task of probeTasks) {
+      try {
+        const res = await fetchTaskPageDirect(origin, task, 0, cfg, deviceId);
+        const parsed = res.ok ? parseItemsFromData(res.json, makeTaskMeta({ ...task, taskKey: task.collectionId || task.filterId })) : [];
+        const nextOffset = res.ok ? res.json?.data?.pageOffset?.nextOffset : undefined;
+        report.direct.push({
+          origin,
+          taskType: task.type,
+          name: `${task.category} › ${task.name}`,
+          ok: res.ok,
+          status: res.status,
+          contentType: res.contentType,
+          bodyLength: res.bodyLength,
+          isWaf: res.isWaf,
+          wafAction: res.wafAction || null,
+          xCache: res.xCache || null,
+          itemsParsed: parsed.length,
+          nextOffsetType: typeof nextOffset,
+          nextOffsetSample: nextOffset === undefined ? null : String(nextOffset).slice(0, 40)
+        });
+      } catch (err) {
+        report.direct.push({ origin, taskType: task.type, name: task.name, ok: false, error: err.message });
+      }
     }
   }
 
   const anyDirectOk = report.direct.some((d) => d.ok);
   if ((!anyDirectOk || cfg.scrape.mode === 'browser') && report.chromiumPath) {
-    const singleCfg = {
-      ...cfg,
-      collections: [firstColl],
-      scrape: { ...cfg.scrape, maxPagesPerCollection: 1 }
-    };
     try {
-      const bRes = await scrapeWithBrowser(singleCfg, deviceId);
+      const bRes = await scrapeTasksWithBrowser(
+        { ...cfg, scrape: { ...cfg.scrape, maxPagesPerCollection: 1 } },
+        probeTasks,
+        deviceId
+      );
       report.browser = {
-        ok: bRes.items.length > 0,
+        ok: Object.values(bRes.itemsByGroup || {}).some((a) => a.length > 0),
         origin: bRes.origin,
         buildVersion: bRes.buildVersion,
-        itemsParsed: bRes.items.length,
+        statsByGroup: bRes.statsByGroup,
         wafBlocked: bRes.wafBlocked,
         stats: bRes.stats
       };
@@ -946,6 +1214,7 @@ async function probeConnectivity(cfg) {
 }
 
 module.exports = {
+  ITEMS_PER_FILTER_PAGE,
   generateMatcher,
   getOrCreateDeviceId,
   findBrowserExecutable,
@@ -953,14 +1222,20 @@ module.exports = {
   extractVariations,
   parseItemsFromData,
   getNextOffset,
+  shouldFetchFilterPage2,
   buildCollectionUrl,
+  buildFilterRequestUrl,
+  buildFilterRequestBody,
+  dedupeTasksForRun,
+  groupRawPages,
   parseCookiesForDomains,
   parseProxyArg,
   resetBrowserProfile,
   dedupeItems,
   detectWafFromHeaders,
-  scrapeDirect,
-  scrapeWithBrowser,
+  scrapeTasksDirect,
+  scrapeTasksWithBrowser,
+  scrapeTasks,
   scrapeNoiceDeals,
   probeConnectivity
 };

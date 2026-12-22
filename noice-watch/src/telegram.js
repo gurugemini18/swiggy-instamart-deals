@@ -56,9 +56,10 @@ function formatCompactItem(deal, index = null) {
 function buildAlertBatches(deals, options = {}) {
   if (!deals || deals.length === 0) return [];
 
+  const title = options.headerTitle || '✨ The NOICE Store';
   const timeTag = options.timeString ? ` • ${escapeHtml(options.timeString)}` : '';
   const minTag = options.minDiscount ? ` • ≥${options.minDiscount}%` : '';
-  const headerTag = `<b>[✨ The NOICE Store • ${deals.length} Found${minTag}${timeTag}]</b>\n\n`;
+  const headerTag = `<b>[${escapeHtml(title)} • ${deals.length} Found${minTag}${timeTag}]</b>\n\n`;
 
   const batches = [];
   let currentText = headerTag;

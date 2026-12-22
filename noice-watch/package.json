@@ -11,6 +11,8 @@
     "once": "node src/index.js --once",
     "dry-run": "node src/index.js --once --dry-run",
     "probe": "node src/index.js --probe",
+    "groups": "node src/index.js --list-groups",
+    "sync-catalog": "node scripts/sync-catalog.js",
     "test": "node --test test/*.test.js"
   },
   "dependencies": {

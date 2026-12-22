@@ -2,7 +2,13 @@
 
 const fs = require('fs');
 const path = require('path');
+const {
+  getBrandThresholdMatch,
+  getBrandMaxPriceMatch,
+  isStaticCooldownCandidate
+} = require('./filters');
 
+const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const SIXTY_DAYS_MS = 60 * 24 * 60 * 60 * 1000;
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 
@@ -31,7 +37,12 @@ function writeJsonAtomic(filePath, data) {
   fs.renameSync(tmpPath, filePath);
 }
 
-function getCacheFilePath(dataDir) {
+function getCacheFilePath(dataDir, groupId = 'noice') {
+  const safe = String(groupId || 'noice').replace(/[^a-zA-Z0-9_-]/g, '_');
+  return path.join(dataDir, 'cache', `${safe}.json`);
+}
+
+function getLegacyNoiceCachePath(dataDir) {
   return path.join(dataDir, 'deals_cache_noice.json');
 }
 
@@ -48,8 +59,7 @@ function emptyCache() {
   };
 }
 
-function loadCache(dataDir) {
-  const raw = readJsonAtomic(getCacheFilePath(dataDir), null);
+function normalizeCacheObject(raw) {
   if (!raw || typeof raw !== 'object') return emptyCache();
   return {
     ...emptyCache(),
@@ -59,8 +69,23 @@ function loadCache(dataDir) {
   };
 }
 
-function saveCacheAtomic(dataDir, cache) {
-  writeJsonAtomic(getCacheFilePath(dataDir), cache);
+function loadCache(dataDir, groupId = 'noice') {
+  const groupPath = getCacheFilePath(dataDir, groupId);
+  if (fs.existsSync(groupPath)) {
+    return normalizeCacheObject(readJsonAtomic(groupPath, null));
+  }
+  // Seamless migration from Stage 0 single-store cache file.
+  if (groupId === 'noice') {
+    const legacyPath = getLegacyNoiceCachePath(dataDir);
+    if (fs.existsSync(legacyPath)) {
+      return normalizeCacheObject(readJsonAtomic(legacyPath, null));
+    }
+  }
+  return emptyCache();
+}
+
+function saveCacheAtomic(dataDir, cache, groupId = 'noice') {
+  writeJsonAtomic(getCacheFilePath(dataDir, groupId), cache);
 }
 
 function getIstWeekStart(istDate, resetDay = 1) {
@@ -73,6 +98,7 @@ function getIstWeekStart(istDate, resetDay = 1) {
 function getIstContext({ nowMs = Date.now(), refreshCycle = 'weekly', resetDay = 1 } = {}) {
   const istDate = new Date(nowMs + IST_OFFSET_MS);
   const dateStr = istDate.toISOString().slice(0, 10);
+  const dayOfWeek = istDate.getUTCDay(); // 0 = Sun, 3 = Wed
   const hour = istDate.getUTCHours();
   const minute = istDate.getUTCMinutes();
   const minuteSlot = minute < 30 ? '00' : '30';
@@ -90,7 +116,7 @@ function getIstContext({ nowMs = Date.now(), refreshCycle = 'weekly', resetDay =
       hour12: true
     }).format(new Date(nowMs)) + ' IST';
 
-  return { dateStr, hour, minute, runId, cycleId, dailyCycleId, weeklyCycleId, nowMs, timeString };
+  return { dateStr, dayOfWeek, hour, minute, runId, cycleId, dailyCycleId, weeklyCycleId, nowMs, timeString };
 }
 
 function isWithinActiveWindow(hour, startHour, endHour) {
@@ -142,14 +168,18 @@ function getCanonicalItemKey(item) {
 }
 
 /**
- * Pure evaluation step: returns alert candidates and updated in-memory tracking metadata
- * without marking items as alerted on disk until Telegram delivery confirms success.
+ * Pure evaluation step supporting per-item minDiscount, brand thresholds,
+ * brand price caps, and 30-day static-price cooldown without touching disk.
  */
 function evaluateDeals(items, cache, options = {}) {
-  const minDiscount = Number.isFinite(options.minDiscount) ? options.minDiscount : 70;
+  const defaultMinDiscount = Number.isFinite(options.minDiscount) ? options.minDiscount : 70;
   const refreshCycle = options.refreshCycle === 'daily' ? 'daily' : 'weekly';
   const resetDay = Number.isFinite(options.weeklyResetDay) ? options.weeklyResetDay : 1;
   const startHour = Number.isFinite(options.activeStartHour) ? options.activeStartHour : 9;
+  const enableBrandFilters = options.enableBrandFilters !== false;
+  const enableStaticCooldown = options.enableStaticCooldown !== false;
+  const brandThresholds = options.brandThresholds;
+  const brandMaxPrices = options.brandMaxPrices;
 
   const ctx = options.context || getIstContext({ refreshCycle, resetDay });
   const { dateStr, hour, runId, cycleId, dailyCycleId, weeklyCycleId, nowMs } = ctx;
@@ -165,14 +195,30 @@ function evaluateDeals(items, cache, options = {}) {
 
   const isFirstRunOfCycle = refreshCycle === 'weekly' ? isWeeklyFirstRun : isDailyFirstRun;
 
-  // Dedupe candidates within this run by canonical key, preferring highest discount / lowest price.
   const bestByKey = new Map();
   let totalMetCriteria = 0;
+  let discardedByBrandThreshold = 0;
+  let discardedByBrandPriceCap = 0;
 
   for (const item of items || []) {
     if (!item || !Number.isFinite(item.mrp) || !Number.isFinite(item.price)) continue;
     if (item.mrp <= 0 || item.price <= 0 || item.price > item.mrp) continue;
-    if (item.discount < minDiscount) continue;
+
+    const threshold = Number.isFinite(item.minDiscount) ? item.minDiscount : defaultMinDiscount;
+    if (item.discount < threshold) continue;
+
+    if (enableBrandFilters) {
+      const brandMatch = getBrandThresholdMatch(item, brandThresholds);
+      if (brandMatch && item.discount < brandMatch.threshold) {
+        discardedByBrandThreshold++;
+        continue;
+      }
+      const priceCapMatch = getBrandMaxPriceMatch(item, brandMaxPrices);
+      if (priceCapMatch && item.price > priceCapMatch.maxPrice) {
+        discardedByBrandPriceCap++;
+        continue;
+      }
+    }
 
     const key = getCanonicalItemKey(item);
     if (!key) continue;
@@ -180,17 +226,18 @@ function evaluateDeals(items, cache, options = {}) {
     const prevBest = bestByKey.get(key);
     if (!prevBest) {
       totalMetCriteria++;
-      bestByKey.set(key, { ...item, canonicalKey: key });
+      bestByKey.set(key, { ...item, canonicalKey: key, appliedThreshold: threshold });
     } else if (
       item.discount > prevBest.discount ||
       (item.discount === prevBest.discount && item.price < prevBest.price)
     ) {
-      bestByKey.set(key, { ...item, canonicalKey: key });
+      bestByKey.set(key, { ...item, canonicalKey: key, appliedThreshold: threshold });
     }
   }
 
   const alerts = [];
   const seenSnapshots = new Map();
+  let cooldownSuppressed = 0;
 
   for (const [key, item] of bestByKey.entries()) {
     const prev = cache.items?.[key] || null;
@@ -212,7 +259,7 @@ function evaluateDeals(items, cache, options = {}) {
     let shouldAlert = false;
     let alertType = 'NEW_DEAL';
 
-    if (isFirstRunOfCycle) {
+    if (isFirstRunOfCycle && !alreadyAlertedInCycle) {
       shouldAlert = true;
       alertType = prev && prevAlertedDisc !== null
         ? (refreshCycle === 'weekly' ? 'WEEKLY_REFRESH' : 'DAILY_DROP')
@@ -223,6 +270,20 @@ function evaluateDeals(items, cache, options = {}) {
     } else if (isDiscountChange) {
       shouldAlert = true;
       alertType = isPriceDrop ? 'PRICE_DROP' : 'DISCOUNT_CHANGE';
+    }
+
+    if (
+      shouldAlert &&
+      enableStaticCooldown &&
+      prev &&
+      prevAlertedPrice !== null &&
+      isStaticCooldownCandidate(item)
+    ) {
+      const lastAlertTime = prev.lastAlertedTimestamp || 0;
+      if (item.price >= prevAlertedPrice && nowMs - lastAlertTime < THIRTY_DAYS_MS) {
+        shouldAlert = false;
+        cooldownSuppressed++;
+      }
     }
 
     seenSnapshots.set(key, item);
@@ -246,6 +307,9 @@ function evaluateDeals(items, cache, options = {}) {
     stats: {
       totalScanned: (items || []).length,
       totalMetCriteria,
+      discardedByBrandThreshold,
+      discardedByBrandPriceCap,
+      cooldownSuppressed,
       alertsCount: alerts.length,
       suppressedCount: Math.max(0, totalMetCriteria - alerts.length),
       refreshCycle,
@@ -258,7 +322,8 @@ function evaluateDeals(items, cache, options = {}) {
 
 /**
  * Commits alerted state ONLY for deals whose Telegram batch succeeded.
- * Failed deals keep their prior lastAlerted* fields so the next cycle retries them.
+ * Failed deals keep their prior lastAlertedCycle so the next run retries them
+ * without re-alerting items that were already delivered.
  */
 function commitDeliveryResults(cache, evaluation, deliveryResult = {}) {
   const committedSet = new Set(deliveryResult.committedKeys || []);
@@ -275,7 +340,7 @@ function commitDeliveryResults(cache, evaluation, deliveryResult = {}) {
       name: item.name,
       brand: item.brand || '',
       pack: item.pack || '',
-      category: item.category || 'The NOICE Store',
+      category: item.category || '',
       subCategory: item.subCategory || '',
       collectionId: item.collectionId || null,
       skuId: item.skuId || null,
@@ -311,6 +376,9 @@ function commitDeliveryResults(cache, evaluation, deliveryResult = {}) {
       refreshCycle: stats.refreshCycle,
       totalScanned: stats.totalScanned,
       totalMetCriteria: stats.totalMetCriteria,
+      discardedByBrandThreshold: stats.discardedByBrandThreshold || 0,
+      discardedByBrandPriceCap: stats.discardedByBrandPriceCap || 0,
+      cooldownSuppressed: stats.cooldownSuppressed || 0,
       alertsFound: stats.alertsCount,
       alertsDelivered: committedSet.size,
       alertsFailed: (deliveryResult.failedKeys || []).length,
@@ -326,9 +394,6 @@ function commitDeliveryResults(cache, evaluation, deliveryResult = {}) {
     }
   }
 
-  // Always advance cycle markers: any item whose Telegram batch failed keeps its
-  // prior lastAlertedCycle, so the next cycle retries only the failed items
-  // without re-alerting items that were already delivered.
   return {
     lastDate: dateStr,
     lastRunHour: hour,
