@@ -55,7 +55,12 @@ services:
       PROFILE_ROTATE_FAILURES: ${PROFILE_ROTATE_FAILURES:-3}
       FAILURE_ALERT_THRESHOLD: ${FAILURE_ALERT_THRESHOLD:-3}
       FAILURE_ALERT_COOLDOWN_MINUTES: ${FAILURE_ALERT_COOLDOWN_MINUTES:-360}
+      DASHBOARD_ENABLED: ${DASHBOARD_ENABLED:-true}
+      PORT: ${PORT:-3000}
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:-}
       DATA_DIR: /app/data
+    ports:
+      - "${PORT:-3000}:3000"
     volumes:
       - noice_watch_data:/app/data
     logging:

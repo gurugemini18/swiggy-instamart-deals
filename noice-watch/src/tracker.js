@@ -88,6 +88,48 @@ function saveCacheAtomic(dataDir, cache, groupId = 'noice') {
   writeJsonAtomic(getCacheFilePath(dataDir, groupId), cache);
 }
 
+function clearGroupCache(dataDir, groupId) {
+  const safe = String(groupId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (!safe) return false;
+  try {
+    fs.rmSync(getCacheFilePath(dataDir, safe), { force: true });
+    if (safe === 'noice') {
+      fs.rmSync(getLegacyNoiceCachePath(dataDir), { force: true });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function listAllCachedDeals(dataDir, groupIds = []) {
+  const out = [];
+  const summaryByGroup = {};
+  for (const gid of groupIds) {
+    const cache = loadCache(dataDir, gid);
+    const entries = Object.entries(cache.items || {});
+    let alertedCount = 0;
+    for (const [key, item] of entries) {
+      const isAlerted = item.lastAlertedTimestamp !== null && item.lastAlertedTimestamp !== undefined;
+      if (isAlerted) alertedCount++;
+      out.push({
+        key,
+        group: gid,
+        ...item,
+        savings: Math.max(0, Math.round((item.mrp || 0) - (item.price || 0))),
+        isAlerted
+      });
+    }
+    summaryByGroup[gid] = {
+      trackedCount: entries.length,
+      alertedCount,
+      lastRunId: cache.lastRunId || null,
+      lastDate: cache.lastDate || null
+    };
+  }
+  return { deals: out, summaryByGroup };
+}
+
 function getIstWeekStart(istDate, resetDay = 1) {
   const day = istDate.getUTCDay(); // 0 = Sun, 1 = Mon, ...
   const diffDays = (day - resetDay + 7) % 7;
@@ -411,6 +453,8 @@ module.exports = {
   emptyCache,
   loadCache,
   saveCacheAtomic,
+  clearGroupCache,
+  listAllCachedDeals,
   readJsonAtomic,
   writeJsonAtomic,
   getIstContext,

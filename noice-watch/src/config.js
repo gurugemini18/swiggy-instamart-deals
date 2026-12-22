@@ -267,6 +267,7 @@ function loadConfig(env = process.env) {
 
   const refreshCycleRaw = String(env.REFRESH_CYCLE || 'weekly').trim().toLowerCase();
   const refreshCycle = refreshCycleRaw === 'daily' ? 'daily' : 'weekly';
+  const warmRefreshCycle = String(env.WARM_REFRESH_CYCLE || 'daily').trim().toLowerCase() === 'weekly' ? 'weekly' : 'daily';
   const weeklyResetDay = parseIntClamped(env.WEEKLY_RESET_DAY, 1, 0, 6);
 
   const tokenRaw = String(env.TELEGRAM_BOT_TOKEN || '').trim();
@@ -317,6 +318,7 @@ function loadConfig(env = process.env) {
       activeStartHour: parseIntClamped(env.ACTIVE_START_HOUR, 9, 0, 23),
       activeEndHour: parseIntClamped(env.ACTIVE_END_HOUR, 23, 0, 23),
       refreshCycle,
+      warmRefreshCycle,
       weeklyResetDay,
       maxWarmGroupsPerTick: parseIntClamped(env.MAX_WARM_GROUPS_PER_TICK, 1, 1, 10)
     },
@@ -351,13 +353,18 @@ function loadConfig(env = process.env) {
       failureThreshold: parseIntClamped(env.FAILURE_ALERT_THRESHOLD, 3, 1, 50),
       failureCooldownMinutes: parseIntClamped(env.FAILURE_ALERT_COOLDOWN_MINUTES, 360, 15, 10080)
     },
+    dashboard: {
+      enabled: parseBool(env.DASHBOARD_ENABLED, true),
+      port: parseIntClamped(env.PORT || env.DASHBOARD_PORT, 3000, 1, 65535),
+      password: String(env.DASHBOARD_PASSWORD || env.ADMIN_PASSWORD || '').trim()
+    },
     dataDir: path.resolve(env.DATA_DIR || path.join(__dirname, '..', 'data'))
   };
 }
 
-function validateConfig(cfg, { requireTelegram = true } = {}) {
+function validateConfig(cfg, { requireTelegram = true, requireStore = true } = {}) {
   const errors = [];
-  if (!cfg.store.sid || cfg.store.sid === 'your_store_id_here') {
+  if (requireStore && (!cfg.store.sid || cfg.store.sid === 'your_store_id_here')) {
     errors.push('SWIGGY_STORE_ID is required (find it in a Swiggy Instamart category URL).');
   }
   if (requireTelegram) {

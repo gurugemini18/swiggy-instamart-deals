@@ -15,8 +15,18 @@ const {
 } = require('./tracker');
 const { scrapeTasks, probeConnectivity, resetBrowserProfile } = require('./scraper');
 const { sendBatchAlerts, sendAdminNotice, redactToken } = require('./telegram');
+const { createLogger } = require('./logger');
+const {
+  loadOverrides,
+  saveOverrides,
+  clearOverrides,
+  buildEffectiveEnv,
+  applyGroupOverrides
+} = require('./runtimeConfig');
+const { createDashboardServer } = require('./server');
 
 const LOCK_STALE_MS = 20 * 60 * 1000;
+const MAX_HISTORY_ENTRIES = 200;
 
 function parseArgs(argv) {
   const args = argv.slice(2);
@@ -37,6 +47,7 @@ function parseArgs(argv) {
     probe: flags.has('--probe'),
     skipJitter: flags.has('--skip-jitter'),
     listGroups: flags.has('--list-groups'),
+    noDashboard: flags.has('--no-dashboard'),
     groupsOverride
   };
 }
@@ -51,6 +62,14 @@ function getStatePath(dataDir) {
 
 function getHeartbeatPath(dataDir) {
   return path.join(dataDir, 'heartbeat.json');
+}
+
+function getHistoryPath(dataDir) {
+  return path.join(dataDir, 'history.json');
+}
+
+function getProbePath(dataDir) {
+  return path.join(dataDir, 'last-probe.json');
 }
 
 function isProcessAlive(pid) {
@@ -122,12 +141,26 @@ function loadState(dataDir) {
     consecutiveWafBlocks: raw.consecutiveWafBlocks || 0,
     lastFailureAlertAt: raw.lastFailureAlertAt || 0,
     failureAlertActive: Boolean(raw.failureAlertActive),
+    paused: Boolean(raw.paused),
     lastRunByGroup: raw.lastRunByGroup && typeof raw.lastRunByGroup === 'object' ? raw.lastRunByGroup : {}
   };
 }
 
 function saveState(dataDir, state) {
   writeJsonAtomic(getStatePath(dataDir), state);
+}
+
+function loadHistory(dataDir) {
+  const raw = readJsonAtomic(getHistoryPath(dataDir), []);
+  return Array.isArray(raw) ? raw : [];
+}
+
+function appendHistory(dataDir, entry) {
+  const history = loadHistory(dataDir);
+  history.unshift(entry);
+  if (history.length > MAX_HISTORY_ENTRIES) history.length = MAX_HISTORY_ENTRIES;
+  writeJsonAtomic(getHistoryPath(dataDir), history);
+  return history;
 }
 
 function sleepInterruptible(ms, signal) {
@@ -143,10 +176,6 @@ function sleepInterruptible(ms, signal) {
   });
 }
 
-/**
- * Selects groups due this tick while capping warm groups per tick so a single
- * Oracle VM IP spreads category scans smoothly over time.
- */
 function selectDueGroups(groups, state, ctx, { maxWarmGroupsPerTick = 1, forceAllEnabled = false, groupsOverride = null } = {}) {
   const allGroups = Object.values(groups || {});
   if (groupsOverride && groupsOverride.length > 0) {
@@ -164,7 +193,6 @@ function selectDueGroups(groups, state, ctx, { maxWarmGroupsPerTick = 1, forceAl
       continue;
     }
     const lastTs = lastRunByGroup[g.id] || 0;
-    // Allow 90s early tolerance so 30-min ticks don't drift past interval boundary.
     const dueAt = lastTs + Math.max(0, g.intervalMinutes * 60 * 1000 - 90 * 1000);
     if (!forceAllEnabled && ctx.nowMs < dueAt) continue;
 
@@ -175,11 +203,15 @@ function selectDueGroups(groups, state, ctx, { maxWarmGroupsPerTick = 1, forceAl
     }
   }
 
-  // Pick the stalest warm group(s) first so Fresh/Grocery alternate evenly.
   dueWarm.sort((a, b) => a.lastTs - b.lastTs);
   const pickedWarm = dueWarm.slice(0, maxWarmGroupsPerTick).map((x) => x.group);
 
   return [...dueHot, ...pickedWarm];
+}
+
+function buildEffectiveConfig(baseEnv, overrides) {
+  const cfg = loadConfig(buildEffectiveEnv(baseEnv, overrides));
+  return applyGroupOverrides(cfg, overrides);
 }
 
 async function handleFailureState(cfg, state, reason, { dryRun }) {
@@ -243,6 +275,7 @@ async function handleSuccessState(cfg, state, { dryRun, modeUsed, totalItems, co
     consecutiveWafBlocks: 0,
     lastFailureAlertAt: state.lastFailureAlertAt || 0,
     failureAlertActive: false,
+    paused: Boolean(state.paused),
     lastRunByGroup: nextLastRunByGroup
   };
 
@@ -257,8 +290,10 @@ async function handleSuccessState(cfg, state, { dryRun, modeUsed, totalItems, co
   return next;
 }
 
-async function runCycle(cfg, { dryRun = false, forceAllEnabled = false, groupsOverride = null } = {}) {
+async function runCycle(cfg, { dryRun = false, forceAllEnabled = false, groupsOverride = null, trigger = 'scheduler' } = {}) {
+  const startedAt = Date.now();
   const ctx = getIstContext({
+    nowMs: startedAt,
     refreshCycle: cfg.schedule.refreshCycle,
     resetDay: cfg.schedule.weeklyResetDay
   });
@@ -267,6 +302,27 @@ async function runCycle(cfg, { dryRun = false, forceAllEnabled = false, groupsOv
     console.warn('[Runner] Previous cycle still holds lock; skipping overlapping run.');
     return { ok: true, skipped: true };
   }
+
+  const historyEntry = {
+    id: `${ctx.runId}-${startedAt}`,
+    startedAt,
+    finishedAt: null,
+    durationMs: 0,
+    trigger: dryRun ? 'dry-run' : trigger,
+    modeUsed: null,
+    origin: null,
+    groups: [],
+    completedGroups: [],
+    totalItems: 0,
+    alertsFound: 0,
+    alertsDelivered: 0,
+    alertsFailed: 0,
+    wafHits: 0,
+    statuses: {},
+    ok: false,
+    error: null,
+    groupDetails: {}
+  };
 
   try {
     const state = loadState(cfg.dataDir);
@@ -282,11 +338,12 @@ async function runCycle(cfg, { dryRun = false, forceAllEnabled = false, groupsOv
       return { ok: true, skipped: true, dueGroups: [] };
     }
 
+    historyEntry.groups = dueGroups.map((g) => g.id);
     const tasks = dueGroups.flatMap((g) => g.tasks);
     console.log(
-      `[Runner] Due groups: ${dueGroups.map((g) => `${g.id}(${g.tasks.length})`).join(', ')} | total raw tasks=${tasks.length}`
+      `[Runner] Trigger=${historyEntry.trigger} | Due groups: ${dueGroups.map((g) => `${g.id}(${g.tasks.length})`).join(', ')} | total raw tasks=${tasks.length}`
     );
-    writeHeartbeat(cfg.dataDir, 'running', { runId: ctx.runId, dueGroups: dueGroups.map((g) => g.id) });
+    writeHeartbeat(cfg.dataDir, 'running', { runId: ctx.runId, dueGroups: historyEntry.groups });
 
     let scrapeRes;
     try {
@@ -294,36 +351,52 @@ async function runCycle(cfg, { dryRun = false, forceAllEnabled = false, groupsOv
     } catch (err) {
       const safeMsg = redactToken(err?.message || String(err), cfg.telegram.token);
       console.error(`[Runner] Scrape error: ${safeMsg}`);
-      await handleFailureState(cfg, state, { groups: dueGroups.map((g) => g.id), detail: safeMsg }, { dryRun });
+      await handleFailureState(cfg, state, { groups: historyEntry.groups, detail: safeMsg }, { dryRun });
       writeHeartbeat(cfg.dataDir, 'error', { runId: ctx.runId, error: safeMsg });
+      historyEntry.error = safeMsg;
+      historyEntry.finishedAt = Date.now();
+      historyEntry.durationMs = historyEntry.finishedAt - startedAt;
+      appendHistory(cfg.dataDir, historyEntry);
       return { ok: false, error: safeMsg };
     }
 
+    historyEntry.modeUsed = scrapeRes.modeUsed;
+    historyEntry.origin = scrapeRes.origin;
+    historyEntry.wafHits = scrapeRes.stats?.wafHits || 0;
+    historyEntry.statuses = scrapeRes.stats?.statuses || {};
+
     const totalItems = dueGroups.reduce((acc, g) => acc + (scrapeRes.itemsByGroup?.[g.id]?.length || 0), 0);
+    historyEntry.totalItems = totalItems;
     console.log(
-      `[Runner] Scrape complete | mode=${scrapeRes.modeUsed} | origin=${scrapeRes.origin} | items=${totalItems} | statuses=${JSON.stringify(scrapeRes.stats?.statuses || {})} | wafHits=${scrapeRes.stats?.wafHits || 0}`
+      `[Runner] Scrape complete | mode=${scrapeRes.modeUsed} | origin=${scrapeRes.origin} | items=${totalItems} | statuses=${JSON.stringify(historyEntry.statuses)} | wafHits=${historyEntry.wafHits}`
     );
 
     if (totalItems === 0) {
+      const detail = scrapeRes.stats?.lastError || '0 items returned';
       await handleFailureState(
         cfg,
         state,
         {
-          groups: dueGroups.map((g) => g.id),
+          groups: historyEntry.groups,
           modeUsed: scrapeRes.modeUsed,
           wafBlocked: scrapeRes.wafBlocked,
-          statuses: scrapeRes.stats?.statuses,
-          detail: scrapeRes.stats?.lastError || '0 items returned'
+          statuses: historyEntry.statuses,
+          detail
         },
         { dryRun }
       );
-      writeHeartbeat(cfg.dataDir, 'error', { runId: ctx.runId, error: '0 items returned' });
-      return { ok: false, error: '0 items returned' };
+      writeHeartbeat(cfg.dataDir, 'error', { runId: ctx.runId, error: detail });
+      historyEntry.error = detail;
+      historyEntry.finishedAt = Date.now();
+      historyEntry.durationMs = historyEntry.finishedAt - startedAt;
+      appendHistory(cfg.dataDir, historyEntry);
+      return { ok: false, error: detail };
     }
 
     let anySendFailed = false;
     let totalAlertsFound = 0;
     let totalAlertsDelivered = 0;
+    let totalAlertsFailed = 0;
     const completedGroups = [];
 
     for (const group of dueGroups) {
@@ -339,6 +412,14 @@ async function runCycle(cfg, { dryRun = false, forceAllEnabled = false, groupsOv
         console.warn(
           `[${group.id}] 0 items (ok=${gStats.okTasks || 0}/${gStats.totalTasks || 0}, empty=${gStats.emptyTasks || 0}, failed=${gStats.failedTasks || 0}). Skipping cache update.`
         );
+        historyEntry.groupDetails[group.id] = {
+          okTasks: gStats.okTasks || 0,
+          totalTasks: gStats.totalTasks || 0,
+          emptyTasks: gStats.emptyTasks || 0,
+          failedTasks: gStats.failedTasks || 0,
+          items: 0,
+          alerts: 0
+        };
         continue;
       }
 
@@ -360,6 +441,19 @@ async function runCycle(cfg, { dryRun = false, forceAllEnabled = false, groupsOv
       console.log(
         `[${group.id}] Coverage=${gStats.okTasks}/${gStats.totalTasks} (empty=${gStats.emptyTasks}, failed=${gStats.failedTasks}) | Items=${items.length} | Met=${evaluation.stats.totalMetCriteria} | BrandFilt=${evaluation.stats.discardedByBrandThreshold} | CapFilt=${evaluation.stats.discardedByBrandPriceCap} | Cooldown=${evaluation.stats.cooldownSuppressed} | Alerts=${evaluation.stats.alertsCount} | Cycle=${evaluation.stats.refreshCycle}/${evaluation.stats.cycleId}`
       );
+
+      historyEntry.groupDetails[group.id] = {
+        okTasks: gStats.okTasks || 0,
+        totalTasks: gStats.totalTasks || 0,
+        emptyTasks: gStats.emptyTasks || 0,
+        failedTasks: gStats.failedTasks || 0,
+        items: items.length,
+        met: evaluation.stats.totalMetCriteria,
+        brandFiltered: evaluation.stats.discardedByBrandThreshold,
+        capFiltered: evaluation.stats.discardedByBrandPriceCap,
+        cooldown: evaluation.stats.cooldownSuppressed,
+        alerts: evaluation.stats.alertsCount
+      };
 
       if (dryRun) {
         for (const d of evaluation.alerts.slice(0, 10)) {
@@ -388,6 +482,7 @@ async function runCycle(cfg, { dryRun = false, forceAllEnabled = false, groupsOv
           minDiscount: group.minDiscount
         });
         totalAlertsDelivered += deliveryResult.committedKeys.length;
+        totalAlertsFailed += deliveryResult.failedKeys.length;
         if (deliveryResult.messagesFailed > 0) anySendFailed = true;
         console.log(
           `[Telegram:${group.id}] Sent ${deliveryResult.messagesSent}/${deliveryResult.totalBatches} batch(es) | committed=${deliveryResult.committedKeys.length} | failed=${deliveryResult.failedKeys.length}`
@@ -407,6 +502,15 @@ async function runCycle(cfg, { dryRun = false, forceAllEnabled = false, groupsOv
       });
     }
 
+    historyEntry.completedGroups = completedGroups;
+    historyEntry.alertsFound = totalAlertsFound;
+    historyEntry.alertsDelivered = totalAlertsDelivered;
+    historyEntry.alertsFailed = totalAlertsFailed;
+    historyEntry.ok = !anySendFailed && completedGroups.length > 0;
+    historyEntry.finishedAt = Date.now();
+    historyEntry.durationMs = historyEntry.finishedAt - startedAt;
+    appendHistory(cfg.dataDir, historyEntry);
+
     writeHeartbeat(cfg.dataDir, 'idle', {
       runId: ctx.runId,
       mode: scrapeRes.modeUsed,
@@ -416,7 +520,7 @@ async function runCycle(cfg, { dryRun = false, forceAllEnabled = false, groupsOv
     });
 
     return {
-      ok: !anySendFailed && completedGroups.length > 0,
+      ok: historyEntry.ok,
       itemsCount: totalItems,
       completedGroups,
       alertsFound: totalAlertsFound,
@@ -429,8 +533,12 @@ async function runCycle(cfg, { dryRun = false, forceAllEnabled = false, groupsOv
 
 async function main() {
   loadDotEnv();
+  const baseEnv = { ...process.env };
   const flags = parseArgs(process.argv);
-  const cfg = loadConfig(process.env);
+
+  const initialDataDir = path.resolve(baseEnv.DATA_DIR || path.join(__dirname, '..', 'data'));
+  let overrides = loadOverrides(initialDataDir);
+  let cfg = buildEffectiveConfig(baseEnv, overrides);
 
   if (flags.listGroups) {
     console.log(`Catalog: ${cfg.catalog.categoryCount} categories / ${cfg.catalog.totalTasks} normalized tasks`);
@@ -442,22 +550,35 @@ async function main() {
     process.exit(0);
   }
 
-  const requireTelegram = !flags.probe && !flags.dryRun;
-  const errors = validateConfig(cfg, { requireTelegram });
+  const startDashboard = !flags.once && !flags.probe && !flags.noDashboard && cfg.dashboard.enabled;
+  const requireTelegram = !flags.probe && !flags.dryRun && !startDashboard;
+  const errors = validateConfig(cfg, { requireTelegram, requireStore: !startDashboard });
   if (errors.length > 0) {
     console.error('❌ Configuration error(s):');
     for (const e of errors) console.error(`   • ${e}`);
     process.exit(1);
   }
 
+  const logger = createLogger({
+    dataDir: cfg.dataDir,
+    getSecrets: () => [
+      cfg.telegram.token,
+      cfg.scrape.cookie,
+      cfg.scrape.proxyUrl,
+      cfg.dashboard?.password
+    ]
+  });
+  logger.installConsoleCapture();
+
   const activeGroups = Object.values(cfg.groups).filter((g) => g.enabled);
   console.log('====================================================');
-  console.log('✨ Instamart Watchlist (Stage 1+2 / Dokploy ARM64)');
+  console.log('✨ Instamart Watchlist + Admin Dashboard (Dokploy ARM64)');
   console.log(`• Enabled groups: ${activeGroups.map((g) => `${g.id}(${g.tasks.length})`).join(', ')}`);
   console.log(`• Warm groups/tick cap: ${cfg.schedule.maxWarmGroupsPerTick} | Tick: every ${cfg.schedule.intervalMinutes} min (jitter 0-${cfg.schedule.jitterMaxSeconds}s)`);
-  console.log(`• Store: sid=${cfg.store.sid} pid=${cfg.store.pid} secid=${cfg.store.secid || '(none)'}`);
+  console.log(`• Store: sid=${cfg.store.sid || '(not set)'} pid=${cfg.store.pid || '(not set)'} secid=${cfg.store.secid || '(none)'}`);
   console.log(`• Brand filters: ${cfg.filters.enableBrandFilters} (${Object.keys(cfg.filters.brandThresholds).length} rules) | 30d cooldown: ${cfg.filters.enableStaticCooldown}`);
   console.log(`• Scrape mode: ${cfg.scrape.mode} | Stealth: ${cfg.scrape.stealthEnabled} | Proxy: ${cfg.scrape.proxyUrl ? 'configured' : 'none'} | Cookie: ${cfg.scrape.cookie ? 'configured' : 'none'}`);
+  console.log(`• Dashboard: ${startDashboard ? `http://0.0.0.0:${cfg.dashboard.port} (auth=${cfg.dashboard.password ? 'on' : 'OFF'})` : 'disabled'}`);
   console.log(`• Data dir: ${cfg.dataDir}`);
   console.log('====================================================');
 
@@ -472,12 +593,127 @@ async function main() {
     const res = await runCycle(cfg, {
       dryRun: flags.dryRun,
       forceAllEnabled: Boolean(flags.groupsOverride),
-      groupsOverride: flags.groupsOverride
+      groupsOverride: flags.groupsOverride,
+      trigger: 'cli-once'
     });
     process.exit(res.ok ? 0 : 1);
   }
 
   const ac = new AbortController();
+  let activeJob = null;
+  let nextTickAt = Date.now();
+  let dashboard = null;
+
+  const isConfigured = () => Boolean(cfg.store.sid && cfg.store.sid !== 'your_store_id_here');
+
+  const controller = {
+    logger,
+    getConfig: () => cfg,
+    getOverrides: () => overrides,
+    applyOverrides(nextOverrides) {
+      overrides = nextOverrides;
+      saveOverrides(cfg.dataDir, overrides);
+      cfg = buildEffectiveConfig(baseEnv, overrides);
+      return cfg;
+    },
+    resetOverrides() {
+      clearOverrides(cfg.dataDir);
+      overrides = {};
+      cfg = buildEffectiveConfig(baseEnv, overrides);
+      return cfg;
+    },
+    getHistory: () => loadHistory(cfg.dataDir),
+    getLastProbe: () => readJsonAtomic(getProbePath(cfg.dataDir), null),
+    getStatusSnapshot() {
+      const state = loadState(cfg.dataDir);
+      const heartbeat = readJsonAtomic(getHeartbeatPath(cfg.dataDir), null);
+      const history = loadHistory(cfg.dataDir);
+      return {
+        state,
+        heartbeat,
+        activeJob,
+        nextTickAt,
+        recentRuns: history.slice(0, 24).reverse(),
+        lastRun: history[0] || null,
+        uptimeSec: Math.floor(process.uptime())
+      };
+    },
+    triggerRun({ groups = null, dryRun = false } = {}) {
+      if (activeJob) {
+        return { started: false, reason: `Job "${activeJob.kind}" is already running.` };
+      }
+      if (!isConfigured()) {
+        return { started: false, reason: 'Set SWIGGY_STORE_ID in Config before running a scan.' };
+      }
+      const job = {
+        kind: dryRun ? 'dry-run' : 'manual',
+        groups: groups || Object.values(cfg.groups).filter((g) => g.enabled).map((g) => g.id),
+        startedAt: Date.now()
+      };
+      activeJob = job;
+      runCycle(cfg, {
+        dryRun,
+        forceAllEnabled: Boolean(groups),
+        groupsOverride: groups,
+        trigger: 'manual'
+      })
+        .catch((err) => console.error('[Dashboard] Manual run failed:', err.message))
+        .finally(() => { activeJob = null; });
+      return { started: true, job };
+    },
+    async runProbe() {
+      if (activeJob) return { ok: false, busy: true, error: `Job "${activeJob.kind}" is already running.` };
+      if (!isConfigured()) return { ok: false, error: 'Set SWIGGY_STORE_ID in Config before running probe.' };
+      activeJob = { kind: 'probe', groups: ['noice'], startedAt: Date.now() };
+      try {
+        console.log('[Probe] Starting connectivity & WAF probe...');
+        const report = await probeConnectivity(cfg);
+        const enriched = { ...report, ranAt: Date.now() };
+        writeJsonAtomic(getProbePath(cfg.dataDir), enriched);
+        console.log(`[Probe] Done. Recommendation: ${report.recommendation}`);
+        return { ok: true, report: enriched };
+      } catch (err) {
+        const msg = redactToken(err?.message || String(err), cfg.telegram.token);
+        console.error(`[Probe] Failed: ${msg}`);
+        return { ok: false, error: msg };
+      } finally {
+        activeJob = null;
+      }
+    },
+    async testTelegram() {
+      if (!cfg.telegram.token || !cfg.telegram.chatId) {
+        return { ok: false, error: 'TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be configured first.' };
+      }
+      const ctx = getIstContext();
+      const res = await sendAdminNotice(
+        cfg.telegram,
+        `✅ <b>Instamart Watch Test Alert</b>\n\nDashboard connectivity verified at <b>${ctx.timeString}</b>.`
+      );
+      if (res.ok) console.log('[Dashboard] Test Telegram alert delivered.');
+      else console.error(`[Dashboard] Test Telegram failed: ${res.error}`);
+      return res;
+    },
+    rotateProfile() {
+      if (activeJob) return { ok: false, error: 'Cannot rotate browser profile while a scan is running.' };
+      const ok = resetBrowserProfile(cfg.dataDir);
+      console.log(`[Dashboard] Browser profile rotated (ok=${ok}).`);
+      return { ok };
+    },
+    setPaused(paused) {
+      const state = loadState(cfg.dataDir);
+      state.paused = Boolean(paused);
+      saveState(cfg.dataDir, state);
+      writeHeartbeat(cfg.dataDir, state.paused ? 'paused' : 'idle');
+      console.log(`[Dashboard] Scheduler ${state.paused ? 'PAUSED' : 'RESUMED'}.`);
+      return state;
+    }
+  };
+
+  if (startDashboard) {
+    dashboard = createDashboardServer(controller);
+    await dashboard.start(cfg.dashboard.port);
+  }
+
   const shutdown = (sig) => {
     console.log(`[Runner] Received ${sig}, shutting down cleanly...`);
     ac.abort();
@@ -485,25 +721,37 @@ async function main() {
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
 
-  const intervalMs = cfg.schedule.intervalMinutes * 60 * 1000;
   let firstRun = true;
 
   while (!ac.signal.aborted) {
     const cycleStart = Date.now();
+    const state = loadState(cfg.dataDir);
+    const intervalMs = cfg.schedule.intervalMinutes * 60 * 1000;
     const ctx = getIstContext({
       nowMs: cycleStart,
       refreshCycle: cfg.schedule.refreshCycle,
       resetDay: cfg.schedule.weeklyResetDay
     });
 
-    if (isWithinActiveWindow(ctx.hour, cfg.schedule.activeStartHour, cfg.schedule.activeEndHour)) {
+    if (state.paused) {
+      console.log('[Scheduler] Paused via dashboard; skipping tick.');
+      writeHeartbeat(cfg.dataDir, 'paused', { istTime: ctx.timeString });
+    } else if (!isConfigured()) {
+      console.warn('[Scheduler] SWIGGY_STORE_ID not set yet; configure it in the dashboard.');
+      writeHeartbeat(cfg.dataDir, 'unconfigured', { istTime: ctx.timeString });
+    } else if (isWithinActiveWindow(ctx.hour, cfg.schedule.activeStartHour, cfg.schedule.activeEndHour)) {
       if (!flags.skipJitter && cfg.schedule.jitterMaxSeconds > 0 && !firstRun) {
         const jitterMs = Math.floor(Math.random() * cfg.schedule.jitterMaxSeconds * 1000);
         console.log(`[Scheduler] Applying polite jitter of ${(jitterMs / 1000).toFixed(1)}s...`);
         await sleepInterruptible(jitterMs, ac.signal);
       }
-      if (!ac.signal.aborted) {
-        await runCycle(cfg, { dryRun: flags.dryRun, groupsOverride: flags.groupsOverride });
+      if (!ac.signal.aborted && !activeJob) {
+        activeJob = { kind: 'scheduler', groups: null, startedAt: Date.now() };
+        try {
+          await runCycle(cfg, { dryRun: flags.dryRun, groupsOverride: flags.groupsOverride, trigger: 'scheduler' });
+        } finally {
+          activeJob = null;
+        }
       }
     } else {
       console.log(
@@ -515,10 +763,12 @@ async function main() {
     firstRun = false;
     const elapsedMs = Date.now() - cycleStart;
     const waitMs = Math.max(30 * 1000, intervalMs - elapsedMs);
+    nextTickAt = Date.now() + waitMs;
     console.log(`[Scheduler] Next tick in ${(waitMs / 60000).toFixed(1)} min.`);
     await sleepInterruptible(waitMs, ac.signal);
   }
 
+  if (dashboard) await dashboard.close();
   writeHeartbeat(cfg.dataDir, 'stopped');
   console.log('[Runner] Exited cleanly.');
 }

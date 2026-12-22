@@ -45,6 +45,14 @@ const {
   sendMessageWithRetry,
   sendBatchAlerts
 } = require('../src/telegram');
+const { createLogger } = require('../src/logger');
+const {
+  buildEffectiveEnv,
+  applyGroupOverrides,
+  serializeConfigForUi,
+  mergeConfigPatch
+} = require('../src/runtimeConfig');
+const { createDashboardServer, csvCell } = require('../src/server');
 
 test('catalog sync keeps strictly 16 NOICE IDs (no 428607) and configures Stage 1+2 groups', () => {
   const expected = [
@@ -75,6 +83,9 @@ test('catalog sync keeps strictly 16 NOICE IDs (no 428607) and configures Stage 
   const dairyTask = cfg.groups.fresh.tasks.find((t) => t.category === 'Dairy, Bread & Eggs');
   assert.equal(dairyTask.categoryName, 'Dairy, Bread and Eggs');
   assert.equal(validateConfig(cfg, { requireTelegram: false }).length, 0);
+  const emptyCfg = loadConfig({});
+  assert.equal(validateConfig(emptyCfg, { requireTelegram: false, requireStore: true }).length, 1);
+  assert.equal(validateConfig(emptyCfg, { requireTelegram: false, requireStore: false }).length, 0);
 });
 
 test('filter-v2 request builders, smart page 2, task dedupe, and groupRawPages work cleanly', () => {
@@ -331,4 +342,232 @@ test('isWithinActiveWindow and telegram formatting/retry/partial delivery work',
   );
   assert.equal(delivery.messagesSent, 1);
   assert.equal(delivery.messagesFailed, batches.length - 1);
+});
+
+test('logger redacts secrets, persists JSONL, notifies subscribers, and clears cleanly', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nw-log-'));
+  const origLog = console.log;
+  const origWarn = console.warn;
+  const origError = console.error;
+  try {
+    const logger = createLogger({
+      dataDir: tmpDir,
+      getSecrets: () => ['SUPER_SECRET_BOT_TOKEN', 'secret_cookie=xyz']
+    });
+    const received = [];
+    const unsub = logger.subscribe((entry) => received.push(entry));
+    logger.installConsoleCapture();
+    console.log('[Test] Bot token SUPER_SECRET_BOT_TOKEN cookie secret_cookie=xyz');
+    console.error('[Test] Sample error line');
+    unsub();
+
+    assert.equal(received.length, 2);
+    assert.ok(!received[0].msg.includes('SUPER_SECRET_BOT_TOKEN'));
+    assert.ok(!received[0].msg.includes('secret_cookie=xyz'));
+    assert.equal(received[0].scope, 'Test');
+    assert.equal(logger.getEntries({ level: 'error' }).length, 1);
+    assert.ok(fs.readFileSync(logger.getRawLogPath(), 'utf8').includes('Sample error line'));
+
+    logger.clear();
+    const afterClear = logger.getEntries();
+    assert.equal(afterClear.length, 1);
+    assert.match(afterClear[0].msg, /Logs cleared/);
+  } finally {
+    console.log = origLog;
+    console.warn = origWarn;
+    console.error = origError;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runtimeConfig validates patches, preserves blank secrets, and hot-applies overrides', () => {
+  const baseEnv = {
+    SWIGGY_STORE_ID: '1400216',
+    TELEGRAM_BOT_TOKEN: '123456:ABCDEF_SECRET_TOKEN',
+    TELEGRAM_CHAT_ID: '-100123'
+  };
+  const baseCfg = loadConfig(baseEnv);
+  const initialUi = serializeConfigForUi(baseCfg, {});
+  assert.equal(initialUi.telegram.hasToken, true);
+  assert.ok(!JSON.stringify(initialUi).includes('ABCDEF_SECRET_TOKEN'));
+  assert.equal(initialUi.schedule.warmRefreshCycle, 'daily');
+
+  const badProxy = mergeConfigPatch({}, { scrape: { proxyUrl: 'not-a-url' } });
+  assert.ok(badProxy.errors.length > 0);
+
+  const noGroups = mergeConfigPatch({}, { groups: [{ id: 'noice', enabled: false }] });
+  assert.ok(noGroups.errors.length > 0);
+
+  const good = mergeConfigPatch({}, {
+    store: { sid: '999999' },
+    telegram: { token: '', chatId: '-100999' },
+    schedule: { warmRefreshCycle: 'weekly', intervalMinutes: 45 },
+    filters: { customBrandThresholds: { Amul: 75, Bad: 120 } },
+    groups: [
+      { id: 'noice', enabled: true, intervalMinutes: 20, minDiscount: 72, refreshCycle: 'daily' },
+      { id: 'snacks', enabled: true, intervalMinutes: 90, minDiscount: 65, refreshCycle: 'daily' }
+    ]
+  });
+  assert.equal(good.errors.length, 0);
+  assert.equal(good.overrides.env.TELEGRAM_BOT_TOKEN, undefined); // blank preserves base env
+  assert.deepEqual(JSON.parse(good.overrides.env.BRAND_MIN_DISCOUNTS), { Amul: 75 });
+
+  const effCfg = applyGroupOverrides(loadConfig(buildEffectiveEnv(baseEnv, good.overrides)), good.overrides);
+  assert.equal(effCfg.store.sid, '999999');
+  assert.equal(effCfg.telegram.token, '123456:ABCDEF_SECRET_TOKEN');
+  assert.equal(effCfg.schedule.warmRefreshCycle, 'weekly');
+  assert.equal(effCfg.groups.noice.minDiscount, 72);
+  assert.equal(effCfg.groups.noice.intervalMinutes, 20);
+  assert.equal(effCfg.groups.snacks.enabled, true);
+  assert.equal(effCfg.groups.snacks.minDiscount, 65);
+  assert.equal(effCfg.filters.brandThresholds.Amul, 75);
+});
+
+test('dashboard server enforces auth, masks secrets, exports safe CSV, and handles actions', async () => {
+  assert.equal(csvCell('=SUM(A1:A2)'), "'=SUM(A1:A2)");
+  assert.equal(csvCell('+cmd'), "'+cmd");
+  assert.equal(csvCell('@foo'), "'@foo");
+  assert.equal(csvCell('plain,text'), '"plain,text"');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nw-srv-'));
+  const baseEnv = {
+    DATA_DIR: tmpDir,
+    SWIGGY_STORE_ID: '1400216',
+    TELEGRAM_BOT_TOKEN: '999:HIDDEN_TOKEN_VALUE',
+    TELEGRAM_CHAT_ID: '12345',
+    DASHBOARD_PASSWORD: 'correct-horse-battery'
+  };
+  let overrides = {};
+  let cfg = loadConfig(baseEnv);
+  let paused = false;
+  const logger = createLogger({ dataDir: tmpDir, getSecrets: () => [cfg.telegram.token, cfg.dashboard.password] });
+
+  // Seed one cached deal with a formula-like name to verify CSV neutralization.
+  const cache = emptyCache();
+  cache.items.k1 = {
+    name: '=EVIL(1)',
+    brand: 'NOICE',
+    pack: '100 g',
+    mrp: 200,
+    price: 40,
+    discount: 80,
+    category: 'The NOICE Store',
+    subCategory: 'Top Deals',
+    lastAlertedDiscount: 80,
+    lastAlertedTimestamp: Date.now(),
+    lastSeen: Date.now()
+  };
+  saveCacheAtomic(tmpDir, cache, 'noice');
+
+  const dashboard = createDashboardServer({
+    logger,
+    getConfig: () => cfg,
+    getOverrides: () => overrides,
+    applyOverrides(next) {
+      overrides = next;
+      cfg = applyGroupOverrides(loadConfig(buildEffectiveEnv(baseEnv, overrides)), overrides);
+      return cfg;
+    },
+    resetOverrides() {
+      overrides = {};
+      cfg = loadConfig(baseEnv);
+      return cfg;
+    },
+    getHistory: () => [{ id: 'r1', startedAt: Date.now(), totalItems: 10, alertsFound: 1, alertsDelivered: 1, groups: ['noice'], ok: true }],
+    getLastProbe: () => ({ recommendation: 'direct', ranAt: Date.now() }),
+    getStatusSnapshot: () => ({ state: { paused, lastRunByGroup: {} }, heartbeat: { status: 'idle' }, activeJob: null, nextTickAt: Date.now() + 60000, recentRuns: [], lastRun: null, uptimeSec: 42 }),
+    triggerRun: ({ groups, dryRun }) => ({ started: true, job: { kind: dryRun ? 'dry-run' : 'manual', groups } }),
+    runProbe: async () => ({ ok: true, report: { recommendation: 'direct' } }),
+    testTelegram: async () => ({ ok: true }),
+    rotateProfile: () => ({ ok: true }),
+    setPaused: (val) => { paused = val; return { paused }; }
+  });
+
+  try {
+    const addr = await dashboard.start(0);
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    // Health & static asset are public with CSP allowing e2b frame-ancestors.
+    const health = await fetch(`${base}/api/health`);
+    assert.equal(health.status, 200);
+    const htmlRes = await fetch(`${base}/`);
+    assert.equal(htmlRes.status, 200);
+    assert.match(htmlRes.headers.get('content-security-policy') || '', /frame-ancestors 'self' https:\/\/\*\.e2b\.app/);
+    const htmlText = await htmlRes.text();
+    assert.match(htmlText, /Instamart Watch/);
+
+    // Protected route rejects unauthenticated requests.
+    const unauth = await fetch(`${base}/api/status`);
+    assert.equal(unauth.status, 401);
+
+    // Wrong password rejected.
+    const badLogin = await fetch(`${base}/api/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'wrong' })
+    });
+    assert.equal(badLogin.status, 401);
+
+    // Correct password issues HttpOnly cookie.
+    const goodLogin = await fetch(`${base}/api/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'correct-horse-battery' })
+    });
+    assert.equal(goodLogin.status, 200);
+    const cookie = (goodLogin.headers.get('set-cookie') || '').split(';')[0];
+    assert.match(cookie, /^nw_session=/);
+    const authHeaders = { Cookie: cookie };
+
+    // GET /api/config masks secret token.
+    const cfgRes = await fetch(`${base}/api/config`, { headers: authHeaders });
+    assert.equal(cfgRes.status, 200);
+    const cfgBody = await cfgRes.text();
+    assert.ok(!cfgBody.includes('HIDDEN_TOKEN_VALUE'));
+
+    // PATCH /api/config hot-reloads group settings.
+    const patchRes = await fetch(`${base}/api/config`, {
+      method: 'PATCH',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ groups: [{ id: 'noice', enabled: true, intervalMinutes: 15, minDiscount: 75, refreshCycle: 'daily' }] })
+    });
+    assert.equal(patchRes.status, 200);
+    assert.equal(cfg.groups.noice.minDiscount, 75);
+
+    // CSV export neutralizes leading '='.
+    const csvRes = await fetch(`${base}/api/deals.csv`, { headers: authHeaders });
+    assert.equal(csvRes.status, 200);
+    const csvText = await csvRes.text();
+    assert.match(csvText, /'=EVIL\(1\)/);
+
+    // Scheduler pause + manual run + cache delete work.
+    const pauseRes = await fetch(`${base}/api/actions/scheduler`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paused: true })
+    });
+    assert.equal((await pauseRes.json()).paused, true);
+
+    const runRes = await fetch(`${base}/api/actions/run`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ groups: ['noice'], dryRun: true })
+    });
+    assert.equal(runRes.status, 202);
+
+    const delRes = await fetch(`${base}/api/cache/noice`, { method: 'DELETE', headers: authHeaders });
+    assert.equal(delRes.status, 200);
+
+    const dealsAfter = await (await fetch(`${base}/api/deals`, { headers: authHeaders })).json();
+    assert.equal(dealsAfter.total, 0);
+
+    // Bearer token fallback also works.
+    const bearerStatus = await fetch(`${base}/api/status`, {
+      headers: { Authorization: 'Bearer correct-horse-battery' }
+    });
+    assert.equal(bearerStatus.status, 200);
+  } finally {
+    await dashboard.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

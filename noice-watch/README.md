@@ -23,6 +23,7 @@ Minimal, stealth-hardened Telegram alert worker for **Swiggy Instamart** synced 
 - **Stealth hardening**: Direct HTTP probe first, automatic fallback to stealth headless Chromium with persistent profile (`/app/data/browser-profile`), dynamic UA/Client Hints matching installed Chromium (`Linux`/`arm` on ARM64), `en-IN` / `Asia/Kolkata`, randomized `1.5–3.2s` pacing, WAF circuit breaker, and profile rotation.
 - **Anti-noise filters**: Synced `brandThresholds` (with word-boundary matching + guards for `Capsicum`, `ANT`, `Noise`, `Plush`, and lighting-only brands), `brandMaxPrices` (`NVR ≤ ₹10`), and 30-day static-price cooldown for decor/cables/smartwatches/jewelry/footwear/inflated-MRP brands.
 - **Per-group atomic caches**: Stored in `/app/data/cache/<group>.json` (auto-reads legacy `/app/data/deals_cache_noice.json` for seamless migration). Commits alerted state **only after** Telegram confirms delivery.
+- **Built-in Admin Dashboard**: Zero-dependency Node HTTP control plane (`0.0.0.0:${PORT:-3000}`) with Overview telemetry & inline SVG chart, Deals browser & safe CSV export, Groups & Catalog explorer, Run History & Probe report viewer, live SSE Logs console, hot-reloaded Runtime Config editor (`/app/data/runtime-config.json`), pause/resume scheduler, manual/dry-run triggers, and HMAC-cookie / Bearer auth (`DASHBOARD_PASSWORD`).
 
 ## Deploy on Dokploy (Dockerfile)
 - **Branch**: `arena/39a8d190-swiggy-instamart-deals`
@@ -31,7 +32,9 @@ Minimal, stealth-hardened Telegram alert worker for **Swiggy Instamart** synced 
 - **Dockerfile Path**: `noice-watch/Dockerfile`
 - **Docker Context Path**: `noice-watch`
 - **Volume Mount**: Named volume `noice_watch_data` → `/app/data`
-- **Required Env**: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `SWIGGY_STORE_ID` (and optional `SWIGGY_PRIMARY_STORE_ID` / `SWIGGY_SECONDARY_STORE_ID`).
+- **Domain Port**: Route your Dokploy domain to container port `3000` (for the Admin Dashboard)
+- **Required Env**: `DASHBOARD_PASSWORD` (strongly recommended before exposing publicly), plus `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `SWIGGY_STORE_ID` (which can also be set or hot-reloaded from the dashboard Config tab).
+- **Optional**: Set `DASHBOARD_ENABLED=false` to run headless without the HTTP server.
 
 ## Useful Commands
 ```bash
@@ -39,6 +42,7 @@ npm run groups                           # inspect all groups, cadences & task c
 npm run probe                            # test 1 collection + 1 filter-v2 call from OCI IP
 npm run dry-run                          # dry-run due groups (no Telegram / no cache write)
 node src/index.js --once --dry-run --groups=noice,topDeals
+node src/index.js --no-dashboard         # run scheduler without HTTP dashboard
 npm run sync-catalog                     # regenerate src/catalog.json & src/filters.json
 npm test                                 # run unit tests
 ```
